@@ -1,0 +1,53 @@
+#!/bin/sh
+# ioboard - talk to the EarlySense "I/O Board" MCU through the serial port.
+#
+# The I/O board (EarlySense I/O Board 2.6) sits between the AAEON GENE-LN05 SBC and the
+# outside world. Its microcontroller is wired to the SBC serial port ttyS2 (57600 8N1).
+# Packet format:  AA <len=07> 57 <d1> <d2> <d3> <d4> <chk> CC     chk = (len + d1+d2+d3+d4) & 0xFF
+#
+# Usage (run as root, e.g. with sudo):
+#   ioboard init       watchdog off + USB ports on  (what the boot script does)
+#   ioboard wd-off     disable the watchdog that resets the PC every 150 s
+#   ioboard wd-on      enable the watchdog again (the PC will reset 150 s later unless it is turned off again!)
+#   ioboard usb-on     power/enable the external USB ports on the I/O board
+#   ioboard usb-off    cut power to those USB ports
+#   ioboard poweroff   sync, freeze disks read-only, then the board cuts power (power button turns it on)
+#   ioboard status     show serial device and the USB devices currently seen
+#
+# Octal escapes are used because dash's printf has no \x support.
+
+DEV=/dev/ttyS2
+
+send() {
+  [ -c "$DEV" ] || { echo "ioboard: $DEV not found" >&2; exit 1; }
+  [ "$(id -u)" = 0 ] || { echo "ioboard: run as root (sudo ioboard $CMD)" >&2; exit 1; }
+  stty -F "$DEV" 57600 cs8 -cstopb || exit 1
+  printf "$1" > "$DEV"
+}
+
+CMD="$1"
+case "$CMD" in
+  wd-off)  send '\252\007\127\200\002\000\001\212\314' ;;   # AA 07 57 80 02 00 01 8A CC
+  wd-on)   send '\252\007\127\200\002\022\001\234\314' ;;   # AA 07 57 80 02 12 01 9C CC
+  usb-on)  send '\252\007\127\001\020\001\001\032\314' ;;   # AA 07 57 01 10 01 01 1A CC
+  usb-off) send '\252\007\127\001\020\000\001\031\314' ;;   # AA 07 57 01 10 00 01 19 CC
+  init)    send '\252\007\127\200\002\000\001\212\314'
+           sleep 1
+           send '\252\007\127\001\020\001\001\032\314' ;;
+  poweroff)
+    # Instant power cut by the I/O board: flush and freeze the disks first (SysRq s = sync, u = remount ro).
+    [ "$(id -u)" = 0 ] || { echo "ioboard: run as root (sudo ioboard poweroff)" >&2; exit 1; }
+    sync
+    echo 1 > /proc/sys/kernel/sysrq
+    echo s > /proc/sysrq-trigger; sleep 2
+    echo u > /proc/sysrq-trigger; sleep 2
+    send '\252\007\127\001\015\043\001\071\314' ;;                # AA 07 57 01 0D 23 01 39 CC
+  status)
+    ls -l "$DEV" 2>&1
+    echo "--- USB devices (root hubs hidden):"
+    lsusb 2>/dev/null | grep -v 'root hub'
+    ;;
+  *)
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1 ;;
+esac

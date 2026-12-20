@@ -1,0 +1,13 @@
+#!/bin/sh
+# EarlySense I/O board init (serial commands to the board MCU on /dev/ttyS2, 57600 8N1).
+# Packet format: AA <len=07> 57 <data...> <checksum = len + sum(data)> CC
+#  - watchdog OFF : AA 07 57 80 02 00 01 8A CC  (vendor "iowd off"; without it the board resets the PC after 150 s)
+#  - USB ports ON : AA 07 57 01 10 01 01 1A CC  (vendor "power_usb"; the I/O-board USB ports are unpowered by default)
+# Octal escapes are used because dash's printf has no \x.
+DEV=/dev/ttyS2
+[ -c "$DEV" ] || exit 0
+stty -F "$DEV" 57600 cs8 -cstopb
+printf '\252\007\127\200\002\000\001\212\314' > "$DEV"
+sleep 1
+printf '\252\007\127\001\020\001\001\032\314' > "$DEV"
+exit 0

@@ -1,0 +1,3 @@
+# Lets the Box Demo program (and any local user) use the I/O board tool without a password.
+# "wd-on" is deliberately NOT allowed: it would make the unit reset itself 150 s later.
+%users ALL=(root) NOPASSWD: /usr/local/sbin/ioboard usb-on, /usr/local/sbin/ioboard usb-off, /usr/local/sbin/ioboard wd-off, /usr/local/sbin/ioboard poweroff, /usr/local/sbin/ioboard status

@@ -1,0 +1,7 @@
+#!/bin/sh
+# disable-ssh - stop the SSH server and keep it from starting at boot.
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+rm -f /etc/runit/runsvdir/default/ssh
+update-rc.d ssh disable >/dev/null 2>&1
+service ssh stop 2>&1 | tail -1
+echo "SSH is disabled. Turn it on again with:  sudo enable-ssh"

@@ -1,0 +1,29 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          firstboot-ids
+# Required-Start:    $local_fs
+# Required-Stop:
+# X-Start-Before:    ssh sshd dbus
+# Default-Start:     S 2 3 4 5
+# Default-Stop:
+# Short-Description: Create per-unit identity (SSH host keys, machine-id) when missing
+### END INIT INFO
+# The master image is shipped without SSH host keys and with an empty machine-id so that
+# every unit creates its own on first boot.
+
+case "$1" in
+  start)
+    if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+      ssh-keygen -A >/dev/null 2>&1
+    fi
+    if [ ! -s /etc/machine-id ]; then
+      dbus-uuidgen --ensure=/etc/machine-id >/dev/null 2>&1
+      mkdir -p /var/lib/dbus
+      rm -f /var/lib/dbus/machine-id
+      ln -s /etc/machine-id /var/lib/dbus/machine-id
+    fi
+    ;;
+  stop|restart|reload|force-reload|status) ;;
+  *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac
+exit 0

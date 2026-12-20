@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Box Demo - example program for the re-purposed EarlySense unit (800x600 resistive touch screen).
+
+One file, Python 3 standard library + tkinter only. Four tabs:
+  State      live dashboard: CPU, memory, swap, disk, Wi-Fi, temperatures, clock
+  I/O board  control of the I/O board (USB port power, watchdog, power off) through the `ioboard` tool
+  Touch      drawing pad with five targets to check touch accuracy
+  Self-test  automatic hardware check, PASS/FAIL report saved to the home folder
+
+EXIT (top right) or the Esc key closes the program and returns to the desktop.
+It is meant as a readable starting point for your own programs - feel free to modify it.
+"""
+import datetime
+import fcntl
+import glob
+import os
+import platform
+import queue
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import tkinter as tk
+
+IOBOARD = "/usr/local/sbin/ioboard"
+BG, PANEL, FG, DIM = "#0f141a", "#1a222d", "#e8eef5", "#8896a8"
+ACC, OK, BAD, WARN, GREY = "#2f81f7", "#2ea043", "#da3633", "#bb8009", "#3b4655"
+SANS = "DejaVu Sans"
+MONO = "DejaVu Sans Mono"
+
+
+# ----------------------------------------------------------------------------- helpers
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def run(cmd, timeout=10):
+    """Run a command, return (returncode, combined output)."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def cpu_times():
+    """(total, idle) jiffies from /proc/stat."""
+    vals = [int(x) for x in read("/proc/stat").splitlines()[0].split()[1:]]
+    return sum(vals), vals[3] + (vals[4] if len(vals) > 4 else 0)
+
+
+def meminfo():
+    d = {}
+    for line in read("/proc/meminfo").splitlines():
+        key, _, val = line.partition(":")
+        parts = val.split()
+        d[key] = int(parts[0]) if parts else 0
+    return d
+
+
+def uptime_s():
+    try:
+        return float(read("/proc/uptime").split()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def fmt_dur(seconds):
+    h, rest = divmod(int(seconds), 3600)
+    m, s = divmod(rest, 60)
+    return "%dh %02dm %02ds" % (h, m, s)
+
+
+def temperatures():
+    out = []
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        name = read(hw + "/name", "hwmon")
+        for t in sorted(glob.glob(hw + "/temp*_input")):
+            try:
+                out.append((name, int(read(t)) / 1000.0))
+            except ValueError:
+                pass
+    return out
+
+
+def wifi_link():
+    """(interface, quality 0-100) from /proc/net/wireless, or None when not connected."""
+    for line in read("/proc/net/wireless").splitlines()[2:]:
+        p = line.replace(":", " ").split()
+        if len(p) >= 3:
+            try:
+                return p[0], max(0, min(100, int(float(p[2]) * 100 / 70)))
+            except ValueError:
+                pass
+    return None
+
+
+def ip_address():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))  # nothing is sent; this only selects the outgoing interface
+        return s.getsockname()[0]
+    except OSError:
+        return "no network"
+    finally:
+        s.close()
+
+
+def level_color(frac):
+    return OK if frac < 0.70 else (WARN if frac < 0.90 else BAD)
+
+
+def big_button(master, text, command, color=ACC, width=18, size=14, height=2):
+    return tk.Button(master, text=text, command=command, bg=color, fg="white", activebackground=color,
+                     activeforeground="white", relief="flat", bd=0, highlightthickness=0,
+                     font=(SANS, size, "bold"), width=width, height=height)
+
+
+class Bar(tk.Canvas):
+    """A simple horizontal progress bar with text."""
+
+    def __init__(self, master, width=520, height=26):
+        super().__init__(master, width=width, height=height, bg=PANEL, highlightthickness=0)
+        self.w, self.h = width, height
+        self.rect = self.create_rectangle(0, 0, 0, height, width=0, fill=ACC)
+        self.txt = self.create_text(width // 2, height // 2, fill=FG, font=(SANS, 10, "bold"))
+
+    def set(self, frac, text, color=ACC):
+        frac = max(0.0, min(1.0, frac))
+        self.coords(self.rect, 0, 0, int(self.w * frac), self.h)
+        self.itemconfig(self.rect, fill=color)
+        self.itemconfig(self.txt, text=text)
+
+
+class Confirm(tk.Frame):
+    """Modal-looking yes/no box placed over the window (touch friendly)."""
+
+    def __init__(self, root, text, on_yes):
+        super().__init__(root, bg=PANEL, highlightbackground=ACC, highlightthickness=3)
+        tk.Label(self, text=text, bg=PANEL, fg=FG, font=(SANS, 15), wraplength=480,
+                 justify="center").pack(padx=30, pady=(26, 18))
+        row = tk.Frame(self, bg=PANEL)
+        row.pack(pady=(0, 24))
+        big_button(row, "Cancel", self.destroy, GREY, width=10).pack(side="left", padx=10)
+        big_button(row, "Yes", lambda: (self.destroy(), on_yes()), BAD, width=10).pack(side="left", padx=10)
+        self.place(relx=0.5, rely=0.5, anchor="center")
+        self.lift()
+
+
+# ----------------------------------------------------------------------------- tab: State
+class StatePage(tk.Frame):
+    def __init__(self, master):
+        super().__init__(master, bg=BG)
+        self.clock = tk.Label(self, bg=BG, fg=FG, font=(SANS, 34, "bold"))
+        self.clock.grid(row=0, column=0, columnspan=2, sticky="w", padx=24, pady=(14, 0))
+        self.date = tk.Label(self, bg=BG, fg=DIM, font=(SANS, 14))
+        self.date.grid(row=1, column=0, columnspan=2, sticky="w", padx=24, pady=(0, 6))
+        self.bars = {}
+        for i, name in enumerate(["CPU load", "Memory", "Swap (zram)", "Disk  /", "Wi-Fi signal"]):
+            tk.Label(self, text=name, bg=BG, fg=DIM, font=(SANS, 13), anchor="w", width=13).grid(
+                row=2 + i, column=0, sticky="w", padx=(24, 8), pady=5)
+            bar = Bar(self)
+            bar.grid(row=2 + i, column=1, sticky="w", pady=5)
+            self.bars[name] = bar
+        self.info = tk.Label(self, bg=BG, fg=FG, font=(SANS, 12), justify="left", anchor="w", wraplength=740)
+        self.info.grid(row=7, column=0, columnspan=2, sticky="w", padx=24, pady=(14, 0))
+        self.prev = cpu_times()
+        self.tick()
+
+    def on_show(self):
+        pass
+
+    def tick(self):
+        now = datetime.datetime.now()
+        self.clock.config(text=now.strftime("%H:%M:%S"))
+        self.date.config(text=now.strftime("%A, %d %B %Y"))
+
+        total, idle = cpu_times()
+        dt = total - self.prev[0]
+        load = 1.0 - (idle - self.prev[1]) / dt if dt > 0 else 0.0
+        self.prev = (total, idle)
+        self.bars["CPU load"].set(load, "%d %%" % round(load * 100), level_color(load))
+
+        mi = meminfo()
+        used = mi.get("MemTotal", 1) - mi.get("MemAvailable", 0)
+        frac = used / max(1, mi.get("MemTotal", 1))
+        self.bars["Memory"].set(frac, "%d / %d MB" % (used // 1024, mi.get("MemTotal", 0) // 1024), level_color(frac))
+        st, sf = mi.get("SwapTotal", 0), mi.get("SwapFree", 0)
+        self.bars["Swap (zram)"].set((st - sf) / st if st else 0, "%d / %d MB" % ((st - sf) // 1024, st // 1024), ACC)
+
+        total_b, used_b, free_b = shutil.disk_usage("/")
+        self.bars["Disk  /"].set(used_b / total_b, "%.1f / %.1f GB" % (used_b / 1e9, total_b / 1e9),
+                                 level_color(used_b / total_b))
+        link = wifi_link()
+        if link:
+            self.bars["Wi-Fi signal"].set(link[1] / 100.0, "%d %%" % link[1], OK if link[1] >= 40 else WARN)
+        else:
+            self.bars["Wi-Fi signal"].set(0, "not connected", ACC)
+
+        temps = ", ".join("%s %.0f C" % (n, t) for n, t in temperatures()) or "n/a"
+        if "coretemp" in temps:
+            temps += " (CPU sensor: approximate)"
+        self.info.config(text="IP address: %s     Uptime: %s\nTemperatures: %s\n%s  |  Python %s" % (
+            ip_address(), fmt_dur(uptime_s()), temps, platform.release(), platform.python_version()))
+        self.after(1000, self.tick)
+
+
+# ----------------------------------------------------------------------------- tab: I/O board
+class IOPage(tk.Frame):
+    def __init__(self, master, root):
+        super().__init__(master, bg=BG)
+        self.root = root
+        tk.Label(self, text="EarlySense I/O board", bg=BG, fg=FG, font=(SANS, 18, "bold")).pack(
+            anchor="w", padx=24, pady=(12, 0))
+        tk.Label(self, bg=BG, fg=DIM, font=(SANS, 11), justify="left", wraplength=750, anchor="w",
+                 text="The I/O board has its own microcontroller. It powers the USB ports on the board and "
+                      "contains a watchdog that resets the computer unless it is switched off (the system does "
+                      "this at every boot). These buttons talk to it with the 'ioboard' tool.").pack(
+            anchor="w", padx=24, pady=(2, 10))
+        grid = tk.Frame(self, bg=BG)
+        grid.pack(padx=24, anchor="w")
+        big_button(grid, "USB ports ON", lambda: self.do("usb-on"), OK, width=22).grid(row=0, column=0, padx=(0, 10), pady=5)
+        big_button(grid, "USB ports OFF", lambda: self.do("usb-off"), WARN, width=22).grid(row=0, column=1, pady=5)
+        big_button(grid, "Watchdog OFF (send again)", lambda: self.do("wd-off"), ACC, width=22).grid(row=1, column=0, padx=(0, 10), pady=5)
+        big_button(grid, "POWER OFF the unit", self.ask_poweroff, BAD, width=22).grid(row=1, column=1, pady=5)
+        self.result = tk.Label(self, text="", bg=BG, fg=FG, font=(SANS, 12, "bold"), anchor="w")
+        self.result.pack(anchor="w", padx=24, pady=(8, 2))
+        tk.Label(self, text="USB devices now (root hubs hidden):", bg=BG, fg=DIM, font=(SANS, 11)).pack(anchor="w", padx=24)
+        self.devs = tk.Label(self, bg=PANEL, fg=FG, font=(MONO, 9), justify="left", anchor="nw", wraplength=750)
+        self.devs.pack(fill="x", padx=24, pady=(2, 0), ipady=4)
+
+    def on_show(self):
+        self.refresh()
+
+    def refresh(self):
+        rc, out = run(["lsusb"])
+        lines = [l.split("ID ", 1)[-1] for l in out.splitlines() if "root hub" not in l]
+        self.devs.config(text="\n".join(lines) if lines else "(none)")
+
+    def do(self, action):
+        rc, out = run(["sudo", "-n", IOBOARD, action], timeout=15)
+        if rc == 0:
+            self.result.config(text="%s: done" % action, fg=OK)
+        else:
+            self.result.config(text="%s failed: %s" % (action, out[:90]), fg=BAD)
+        self.after(1500, self.refresh)
+
+    def ask_poweroff(self):
+        Confirm(self.root, "Power off the unit now?\nThe disk is synced first; switch it on again with the power button.",
+                lambda: self.do("poweroff"))
+
+
+# ----------------------------------------------------------------------------- tab: Touch
+class TouchPage(tk.Frame):
+    R = 24
+
+    def __init__(self, master):
+        super().__init__(master, bg=BG)
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x")
+        self.info = tk.Label(top, bg=BG, fg=FG, font=(SANS, 12), anchor="w")
+        self.info.pack(side="left", padx=12, pady=6)
+        tk.Button(top, text="Clear", command=self.reset, bg=GREY, fg="white", relief="flat", bd=0,
+                  font=(SANS, 12, "bold"), width=8, highlightthickness=0).pack(side="right", padx=8, pady=4)
+        self.c = tk.Canvas(self, bg="#0b0f14", highlightthickness=0)
+        self.c.pack(fill="both", expand=True)
+        self.c.bind("<Configure>", lambda e: self.reset())
+        self.c.bind("<ButtonPress-1>", self.down)
+        self.c.bind("<B1-Motion>", self.move)
+        self.targets, self.hits, self.last = [], set(), None
+
+    def on_show(self):
+        pass
+
+    def reset(self):
+        self.c.delete("all")
+        w, h = max(self.c.winfo_width(), 100), max(self.c.winfo_height(), 100)
+        self.targets = [(40, 40), (w - 40, 40), (w - 40, h - 40), (40, h - 40), (w // 2, h // 2)]
+        self.hits = set()
+        for x, y in self.targets:
+            self.c.create_oval(x - self.R, y - self.R, x + self.R, y + self.R, outline=DIM, width=2, tags="t%d_%d" % (x, y))
+            self.c.create_line(x - self.R - 6, y, x + self.R + 6, y, fill=DIM)
+            self.c.create_line(x, y - self.R - 6, x, y + self.R + 6, fill=DIM)
+        self.info.config(text="Tap the 5 targets or draw with a finger/stylus (press firmly: resistive screen)")
+
+    def down(self, e):
+        self.last = (e.x, e.y)
+        self.c.create_oval(e.x - 3, e.y - 3, e.x + 3, e.y + 3, fill=ACC, outline="")
+        msg = "x=%d y=%d" % (e.x, e.y)
+        for i, (x, y) in enumerate(self.targets):
+            if (e.x - x) ** 2 + (e.y - y) ** 2 <= (self.R * 1.7) ** 2:
+                self.hits.add(i)
+                self.c.create_oval(x - self.R, y - self.R, x + self.R, y + self.R, outline=OK, fill="#12361b", width=3)
+                msg += "   offset from target centre: dx=%d dy=%d px" % (e.x - x, e.y - y)
+                break
+        self.info.config(text="%s   |   targets hit: %d/5" % (msg, len(self.hits)))
+
+    def move(self, e):
+        if self.last:
+            self.c.create_line(self.last[0], self.last[1], e.x, e.y, fill=ACC, width=3, capstyle="round")
+        self.last = (e.x, e.y)
+
+
+# ----------------------------------------------------------------------------- tab: Self-test
+def t_display(ctx):
+    w, h = ctx["screen"]
+    return ("PASS" if (w, h) == (800, 600) else "WARN"), "screen %dx%d" % (w, h)
+
+
+def t_cpu(ctx):
+    model = "unknown"
+    for line in read("/proc/cpuinfo").splitlines():
+        if line.startswith("model name"):
+            model = line.split(":", 1)[1].strip()
+            break
+    t0 = time.perf_counter()
+    x = 0
+    for i in range(1500000):
+        x += i * i % 7
+    return "PASS", "%s, %d logical CPUs, benchmark loop %.0f ms" % (
+        model, os.cpu_count() or 1, (time.perf_counter() - t0) * 1000)
+
+
+def t_mem(ctx):
+    size = 48 * 1024 * 1024
+    ok = True
+    for pat in (0x55, 0xAA):
+        buf = bytearray([pat]) * size
+        ok = ok and buf.count(pat) == size
+        del buf
+    total = meminfo().get("MemTotal", 0) // 1024
+    return ("PASS" if ok else "FAIL"), "%d MB RAM, pattern test 2 x 48 MB %s" % (total, "ok" if ok else "ERRORS")
+
+
+def t_storage(ctx):
+    total, used, free = shutil.disk_usage("/")
+    path = os.path.join(os.path.expanduser("~"), ".boxdemo-test.tmp")
+    block = os.urandom(1024 * 1024)
+    t0 = time.perf_counter()
+    try:
+        with open(path, "wb") as f:
+            for _ in range(32):
+                f.write(block)
+            f.flush()
+            os.fsync(f.fileno())
+        dt = time.perf_counter() - t0
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    speed = 32.0 / dt
+    return ("PASS" if speed >= 2 else "WARN"), "%.1f GB card, %.1f GB free, write speed %.1f MB/s (32 MB test)" % (
+        total / 1e9, free / 1e9, speed)
+
+
+def t_usb(ctx):
+    rc, out = run(["lsusb"])
+    devs = [l for l in out.splitlines() if "root hub" not in l]
+    touch = any("14e1:6000" in l for l in devs)
+    names = "; ".join(l.split("ID ", 1)[-1] for l in devs)
+    return ("PASS" if touch else "FAIL"), ("touch controller found; " if touch else "TOUCH CONTROLLER NOT FOUND; ") + \
+        "%d device(s): %s" % (len(devs), names)
+
+
+def t_io(ctx):
+    if not os.path.exists("/dev/ttyS2"):
+        return "FAIL", "/dev/ttyS2 (serial port of the I/O board) is missing"
+    up = uptime_s()
+    if up >= 170:
+        return "PASS", "serial port present; running %s without a watchdog reset (limit 150 s)" % fmt_dur(up)
+    return "INFO", "serial port present; uptime only %d s - run again after 3 minutes to confirm the watchdog is off" % up
+
+
+def t_wifi(ctx):
+    if not os.path.exists("/sys/class/net/wlan0"):
+        return "FAIL", "wlan0 not found"
+    link = wifi_link()
+    if link:
+        return "PASS", "connected, signal %d %%, IP %s" % (link[1], ip_address())
+    return "WARN", "adapter present but not connected"
+
+
+def t_bt(ctx):
+    return ("PASS", "Bluetooth adapter present") if os.path.exists("/sys/class/bluetooth/hci0") \
+        else ("WARN", "no Bluetooth adapter found")
+
+
+def t_time(ctx):
+    rc, out = run(["chronyc", "tracking"])
+    return ("PASS", "clock synchronized over the network (chrony)") if "Normal" in out \
+        else ("WARN", "clock not synchronized (no network?)")
+
+
+def t_temp(ctx):
+    ts = temperatures()
+    hot = [t for n, t in ts if t > 85]
+    return ("WARN" if hot else "PASS"), ", ".join("%s %.0f C" % x for x in ts) or "no sensors"
+
+
+TESTS = [("Display", t_display), ("CPU", t_cpu), ("Memory", t_mem), ("Storage (CF card)", t_storage),
+         ("USB devices", t_usb), ("I/O board + watchdog", t_io), ("Wi-Fi", t_wifi), ("Bluetooth", t_bt),
+         ("Clock", t_time), ("Temperatures", t_temp)]
+
+
+class TestPage(tk.Frame):
+    def __init__(self, master, root):
+        super().__init__(master, bg=BG)
+        self.root, self.q, self.running = root, queue.Queue(), False
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x", padx=12, pady=8)
+        big_button(top, "Run all tests", self.start, ACC, width=16, height=1).pack(side="left")
+        self.status = tk.Label(top, bg=BG, fg=DIM, font=(SANS, 11), anchor="w")
+        self.status.pack(side="left", padx=14)
+        self.text = tk.Text(self, bg=PANEL, fg=FG, font=(MONO, 10), wrap="word", bd=0, highlightthickness=0,
+                            state="disabled", padx=10, pady=8)
+        self.text.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        for tag, color in (("PASS", OK), ("FAIL", BAD), ("WARN", WARN), ("INFO", DIM)):
+            self.text.tag_config(tag, foreground=color, font=(MONO, 10, "bold"))
+        self.text.tag_config("HEAD", foreground=FG, font=(MONO, 11, "bold"))
+        self.after(100, self.poll)
+
+    def on_show(self):
+        pass
+
+    def add(self, tag, text):
+        self.text.config(state="normal")
+        self.text.insert("end", text, tag)
+        self.text.see("end")
+        self.text.config(state="disabled")
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.config(state="disabled")
+        ctx = {"screen": (self.root.winfo_screenwidth(), self.root.winfo_screenheight())}
+        threading.Thread(target=self.worker, args=(ctx,), daemon=True).start()
+
+    def worker(self, ctx):
+        lines, counts = [], {"PASS": 0, "FAIL": 0, "WARN": 0, "INFO": 0}
+        for name, fn in TESTS:
+            self.q.put(("status", "running: %s ..." % name))
+            try:
+                status, detail = fn(ctx)
+            except Exception as e:  # a crashing test is a failed test
+                status, detail = "FAIL", "error: %s" % e
+            counts[status] += 1
+            lines.append((status, name, detail))
+            self.q.put(("line", status, "[%s] " % status, "%s: %s\n" % (name, detail)))
+        verdict = "ALL AUTOMATIC TESTS PASSED" if counts["FAIL"] == 0 else "%d TEST(S) FAILED" % counts["FAIL"]
+        path = self.save_report(lines, verdict)
+        self.q.put(("line", "HEAD", "\n" + verdict, "  (%d pass, %d warn, %d info, %d fail)\n" % (
+            counts["PASS"], counts["WARN"], counts["INFO"], counts["FAIL"])))
+        self.q.put(("line", "INFO", "", "Touch accuracy: use the Touch tab.\nReport saved: %s\n" % path))
+        self.q.put(("done", verdict))
+
+    @staticmethod
+    def save_report(lines, verdict):
+        now = datetime.datetime.now()
+        dmi = lambda n: read("/sys/class/dmi/id/" + n, "?")
+        body = ["Box Demo self-test report", now.strftime("%Y-%m-%d %H:%M:%S"),
+                "Host: %s   Kernel: %s" % (platform.node(), platform.release()),
+                "Board: %s %s" % (dmi("board_vendor"), dmi("board_name")), ""]
+        body += ["[%s] %s: %s" % l for l in lines]
+        body += ["", verdict]
+        path = os.path.join(os.path.expanduser("~"), "boxdemo-report-%s.txt" % now.strftime("%Y%m%d-%H%M%S"))
+        try:
+            with open(path, "w") as f:
+                f.write("\n".join(body) + "\n")
+        except OSError as e:
+            path = "(could not save: %s)" % e
+        return path
+
+    def poll(self):
+        try:
+            while True:
+                item = self.q.get_nowait()
+                if item[0] == "status":
+                    self.status.config(text=item[1])
+                elif item[0] == "line":
+                    if item[1] != "HEAD" and item[2]:
+                        self.add(item[1], item[2])
+                        self.add("", item[3])
+                    else:
+                        self.add("HEAD" if item[1] == "HEAD" else "INFO", item[2] + item[3])
+                elif item[0] == "done":
+                    self.running = False
+                    self.status.config(text=item[1])
+        except queue.Empty:
+            pass
+        self.after(100, self.poll)
+
+
+# ----------------------------------------------------------------------------- main window
+class App:
+    TABS = [("State", "state"), ("I/O board", "io"), ("Touch", "touch"), ("Self-test", "test")]
+
+    def __init__(self, root):
+        self.root = root
+        root.title("Box Demo")
+        root.configure(bg=BG)
+        root.geometry("800x600+0+0")
+        root.attributes("-fullscreen", True)
+        root.bind("<Escape>", lambda e: root.destroy())
+        header = tk.Frame(root, bg=BG)
+        header.pack(fill="x")
+        self.buttons = {}
+        for label, key in self.TABS:
+            b = tk.Button(header, text=label, command=lambda k=key: self.show(k), bg=PANEL, fg=FG, relief="flat",
+                          bd=0, font=(SANS, 13, "bold"), width=10, height=2, activebackground=ACC,
+                          activeforeground="white", highlightthickness=0)
+            b.pack(side="left", padx=(0, 3))
+            self.buttons[key] = b
+        tk.Button(header, text="EXIT", command=root.destroy, bg=BAD, fg="white", relief="flat", bd=0,
+                  font=(SANS, 13, "bold"), width=8, height=2, activebackground=BAD, activeforeground="white",
+                  highlightthickness=0).pack(side="right")
+        body = tk.Frame(root, bg=BG)
+        body.pack(fill="both", expand=True)
+        self.pages = {"state": StatePage(body), "io": IOPage(body, root),
+                      "touch": TouchPage(body), "test": TestPage(body, root)}
+        self.show("state")
+
+    def show(self, key):
+        for k, page in self.pages.items():
+            page.pack_forget()
+            self.buttons[k].config(bg=ACC if k == key else PANEL)
+        self.pages[key].pack(fill="both", expand=True)
+        self.pages[key].on_show()
+
+
+LOCK_PATH = "/tmp/boxdemo-%d.lock" % os.getuid()
+_lock_file = None  # kept open for the whole life of the program; the OS drops the lock when it exits
+
+
+def already_running():
+    """Single-instance guard: True if another copy of this program holds the lock."""
+    global _lock_file
+    _lock_file = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    return False
+
+
+def main():
+    if already_running():
+        run(["wmctrl", "-a", "Box Demo"])  # bring the running copy to the front instead of opening a second one
+        return
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

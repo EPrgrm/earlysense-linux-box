@@ -1,0 +1,26 @@
+#!/bin/sh
+# touch-save-calibration MIN_X MAX_X MIN_Y MAX_Y
+# Writes the evdev calibration of the PenMount touch screen to /etc/X11/xorg.conf.d/99-calibration.conf
+# (used from the next X start). Called by touch-calibrate through sudo; validates its arguments strictly.
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+[ $# -eq 4 ] || { echo "usage: touch-save-calibration MIN_X MAX_X MIN_Y MAX_Y" >&2; exit 2; }
+for v in "$@"; do
+  case "$v" in ''|*[!0-9]*) echo "not a number: $v" >&2; exit 2 ;; esac
+  [ "$v" -le 1023 ] || { echo "out of range (0..1023): $v" >&2; exit 2; }
+done
+C=/etc/X11/xorg.conf.d/99-calibration.conf
+[ -f "$C" ] && cp -f "$C" "$C.previous"
+cat > "$C" <<EOF
+# Touch screen: evdev X driver (like the original EarlySense system). Raw axes are 0..1023.
+# Calibration is "min_x max_x min_y max_y"; min > max = axis inverted (the panel is mounted rotated).
+# Written by touch-calibrate / touch-save-calibration.
+Section "InputClass"
+	Identifier	"calibration"
+	MatchProduct	"DIALOGUE INC PenMount USB"
+	Driver		"evdev"
+	Option		"Calibration"	"$1 $2 $3 $4"
+	Option		"SwapAxes"	"0"
+EndSection
+EOF
+chmod 644 "$C"
+echo "saved: $1 $2 $3 $4"

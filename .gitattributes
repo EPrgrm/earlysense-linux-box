@@ -1,0 +1,7 @@
+# Shell scripts and unit files must keep Unix line endings
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+unit-files/** text eol=lf
+scripts/** text eol=lf
+*.png binary

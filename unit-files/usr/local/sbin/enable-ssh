@@ -1,0 +1,23 @@
+#!/bin/sh
+# enable-ssh - turn the SSH server on. It is OFF in the delivered system, for your safety.
+# Usage:  sudo enable-ssh        (to turn it off again:  sudo disable-ssh)
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+
+DEFAULT_PW=changeme
+HASH=$(getent shadow user | cut -d: -f2)
+if [ -n "$HASH" ] && python3 -c 'import crypt,sys; h=sys.argv[1]; sys.exit(0 if crypt.crypt(sys.argv[2], h)==h else 1)' "$HASH" "$DEFAULT_PW" 2>/dev/null; then
+  echo "Refusing to enable SSH: the password of user 'user' is still the factory password."
+  echo "Anyone on your network could log in as root. Change it first, then run this again:"
+  echo "    passwd"
+  exit 1
+fi
+
+# antiX starts services through runit links and/or sysv rc links: handle both
+[ -d /etc/sv/ssh ] && ln -sfn /etc/sv/ssh /etc/runit/runsvdir/default/ssh
+update-rc.d ssh enable >/dev/null 2>&1
+service ssh start 2>&1 | tail -1
+
+echo
+echo "SSH is enabled and will start at every boot. Connect with:  ssh user@<address>"
+ip -4 -br addr | grep -v '^lo'
+echo "(Port 22 stays open inside your own network; do not forward it on your router.)"

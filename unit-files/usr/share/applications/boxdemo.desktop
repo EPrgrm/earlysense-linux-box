@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Box Demo
+Comment=Hardware dashboard, I/O board panel, touch test and self-test
+Exec=python3 /usr/local/bin/boxdemo
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;System;

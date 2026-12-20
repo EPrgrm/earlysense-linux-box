@@ -1,0 +1,22 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          ioboard-init
+# Required-Start:    $local_fs
+# Required-Stop:
+# Default-Start:     S 2 3 4 5
+# Default-Stop:
+# Short-Description: EarlySense I/O board: watchdog off + USB ports on
+### END INIT INFO
+
+case "$1" in
+  start|restart|reload|force-reload)
+    /usr/local/sbin/ioboard-init
+    ;;
+  stop|status)
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|status}"
+    exit 1
+    ;;
+esac
+exit 0

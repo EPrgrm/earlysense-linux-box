@@ -1,0 +1,22 @@
+# Disk images and dumps: never commit them (they can hold private data and are huge)
+*.img
+*.iso
+*.bin
+*.dd
+*.vmdk
+*.vdi
+*.sha256
+*.info.txt
+backup/
+golden/
+iso/
+vm/
+
+# Keys, credentials, logs, local work
+*.pem
+*.key
+id_*
+*.log
+__pycache__/
+*.pyc
+.env
