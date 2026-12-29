@@ -16,7 +16,7 @@ confidential documents.
 - **Storage**: one CompactFlash card (Apacer, 16 GB), IDE/PATA emulation, partition table MBR with one Linux
   partition starting at LBA 2048. The BIOS boots it in legacy mode, so the replacement system must be installed in
   BIOS/MBR mode, not UEFI.
-- **Network**: 2× Gigabit Ethernet; Intel Wi-Fi + Bluetooth on an M.2 card (Bluetooth USB id `8087:0a2b`).
+- **Network**: 2× Gigabit Ethernet on the board, but only one port is routed to the outside of the case; Intel Wi-Fi + Bluetooth on an M.2 card (Bluetooth USB id `8087:0a2b`).
 - **Display**: 800×600 LVDS. The X server also sees a phantom `VGA1` output that forces a 1024×768 desktop; switch it
   off (`xrandr --output VGA1 --off; xrandr --output LVDS1 --mode 800x600 --fb 800x600`).
 - **Touch**: resistive PenMount USB controller, id `14e1:6000`, raw axes 0..1023, the panel is mounted rotated so both
